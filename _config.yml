@@ -15,3 +15,6 @@ exclude:
   - activities.backup-20260617-113706.csv
   - activities-data.backup-20260617-113529.js
   - activities-data.backup-20260617-113706.js
+  - control
+  - release
+  - release-assets

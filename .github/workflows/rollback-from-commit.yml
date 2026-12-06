@@ -1,0 +1,118 @@
+# 以「固定的提交 SHA」做首次回滾（對應正式站的 ff8ab76）。不需要切換 Pages Source、不需要推送、不依賴 main 的內容或舊建置紀錄（舊建置 30 天後不能重新執行）。
+# 單人維運控制：手動觸發、僅 main、最小權限；來源提交必須列在 main 上 control/rollback-sources.csv 且樹雜湊相符；使用與 GitHub 內建建置相同的 jekyll-build-pages，並套用來源提交自己的 _config.yml 排除設定。
+# 建置後、上傳前有「回滾建置產物最低安全檢查」：首頁與永久入口存在且與來源提交相同、禁止公開目錄／敏感檔案不得出現、重要檔案逐位元組等於來源提交；任一失敗不上傳、不部署。基準＝已與核准帳核對樹雜湊的來源提交本身（不套用新候選版的內容要求）。
+# 部署並行控制：與發布工作流共用固定群組 yimi-pages-production；cancel-in-progress: false。
+#   注意：同群組最多 1 個執行中＋1 個等待中；新的等待中工作會取代舊的等待中工作。上一個發布或回滾尚未完成時，不得再觸發（見管理員手冊）。
+# 輸入 source_sha 一律經 env 傳入並以引號引用，不直接插入 run 指令。
+# Action 版本固定至完整 commit SHA（2026-12-06 以 git ls-remote https://github.com/<owner>/<repo> 查證；所列版本標籤當日指向該 SHA）：
+#   actions/checkout@v4.4.0 = 11d5960a326750d5838078e36cf38b85af677262
+#   actions/jekyll-build-pages@v1.0.13 = 44a6e6beabd48582f863aeeb6cb2151cc1716697
+#   actions/upload-pages-artifact@v3.0.1 = 56afc609e74202658d3ffba0e8f6dda462b719fa
+#   actions/deploy-pages@v4.0.5 = d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+name: Roll back to a fixed source commit
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha: { description: '回滾來源提交的完整 40 碼 SHA（須列於 control/rollback-sources.csv）', required: true }
+concurrency:
+  group: yimi-pages-production
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { path: ctl, persist-credentials: false }
+      - name: 檢查來源提交（格式＋核准表＋樹雜湊欄位）
+        env: { SRC: '${{ inputs.source_sha }}' }
+        run: |
+          set -e
+          case "$SRC" in (*[!0-9a-f]*|"") echo "::error::SHA 格式不正確"; exit 1;; esac
+          [ ${#SRC} -eq 40 ] || { echo "::error::必須是完整 40 碼 SHA"; exit 1; }
+          python3 - ctl/control/rollback-sources.csv <<'PY'
+          import csv,os,re,sys
+          src=os.environ['SRC']; hdr=['label','commit_sha','tree_sha','approved_by','approved_date','status']
+          rows=list(csv.reader(open(sys.argv[1],encoding='utf-8-sig',newline='')))
+          if not rows or rows[0]!=hdr: sys.exit('::error::回滾來源清單表頭不符')
+          bad=[i for i,r in enumerate(rows[1:],2) if len(r)!=6]
+          if bad: sys.exit('::error::回滾來源清單格式錯誤列：%s'%bad)
+          m=[r for r in rows[1:] if r[1]==src]
+          if len(m)==0: sys.exit('::error::來源提交不在回滾來源清單中')
+          if len(m)>1: sys.exit('::error::來源提交在清單中重複（%d 列）'%len(m))
+          r=m[0]
+          if r[5]!='approved': sys.exit('::error::來源提交未核准（status＝%s）'%r[5])
+          if not re.fullmatch(r'[0-9a-f]{40}',r[2]): sys.exit('::error::清單中的樹雜湊格式錯誤')
+          open(os.environ['GITHUB_ENV'],'a').write('ROW_TREE=%s\n'%r[2])
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { ref: '${{ inputs.source_sha }}', path: src, persist-credentials: false }
+      - name: 核對樹雜湊（來源內容與核准一致）
+        env: { SRC: '${{ inputs.source_sha }}' }
+        run: |
+          set -e
+          cd src; [ "$(git rev-parse HEAD)" = "$SRC" ] || { echo "::error::checkout 的 SHA 不符"; exit 1; }
+          T=$(git rev-parse 'HEAD^{tree}'); [ "$T" = "$ROW_TREE" ] || { echo "::error::樹雜湊不符：$T ≠ $ROW_TREE"; exit 1; }
+          echo "來源 $SRC 樹 $T 核對通過" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697 # v1.0.13
+        with: { source: ./src, destination: ./_site }
+      - name: 回滾建置產物最低安全檢查（失敗則不上傳、不部署）
+        run: |
+          set -e
+          python3 - <<'PY'
+          import os,sys,fnmatch
+          site,src='_site','src'
+          fail=[]; info=[]
+          def files(root):
+              out={}
+              for d,ds,fs in os.walk(root):
+                  ds[:]=[x for x in ds if not (root==src and x=='.git')]
+                  for f in fs:
+                      p=os.path.join(d,f); out[os.path.relpath(p,root).replace(os.sep,'/')]=p
+              return out
+          S=files(site); R=files(src)
+          if not S: fail.append('建置產物是空的')
+          # 1 首頁與永久入口
+          if 'index.html' not in S: fail.append('缺少 index.html（首頁）')
+          if 'index.html' not in R: fail.append('來源提交沒有 index.html')
+          if 'platform.html' in R and 'platform.html' not in S: fail.append('來源提交有 platform.html，但建置產物缺少永久入口')
+          if 'platform.html' not in R: info.append('來源提交沒有 platform.html；不要求永久入口')
+          # 2 禁止公開的目錄與敏感檔案（比對建置產物，不看來源）
+          BAD_DIRS={'control','release','release-assets','admin','supabase','tests','tools','schemas','src','config','node_modules'}
+          BAD_PAT=['.env','.env.*','*.pem','*.key','*.sql','*.bak','*.bundle','*.zip','*.log','*private-notes*','*instructor-authorization*','*backup*']
+          for rel in S:
+              parts=rel.split('/')
+              if parts[0].startswith('.git') or any(x=='.github' for x in parts): fail.append('出現 .git／.github：'+rel)
+              elif parts[0] in BAD_DIRS: fail.append('出現禁止公開目錄：'+rel)
+              elif any(fnmatch.fnmatch(parts[-1].lower(),pt) for pt in BAD_PAT): fail.append('出現敏感檔案：'+rel)
+          # 3 重要檔案必須與來源提交逐位元組相同（來源樹雜湊已在前一步與核准帳核對；不套用新候選版的內容要求）
+          KEY=['index.html','platform.html','script.js','styles.css','activities.csv','activities-data.js','content-data.js']
+          KEY+=sorted(r for r in R if (r.startswith('data/') and (r.endswith('.json') or r.endswith('-data.js'))))
+          KEY=[k for k in KEY if k in R]
+          for k in KEY:
+              if k not in S: fail.append('重要檔案缺少：'+k)
+              elif open(S[k],'rb').read()!=open(R[k],'rb').read(): fail.append('重要檔案與來源提交不同：'+k)
+          extra=sorted(k for k in S if k not in R)
+          if extra: info.append('建置產物中有 %d 個來源提交沒有的檔案（不視為失敗，僅記錄）：%s'%(len(extra),extra[:10]))
+          msg='產物檢查：產物 %d 檔；重要檔案逐位元組核對 %d 個；失敗 %d 項'%(len(S),len(KEY),len(fail))
+          print(msg)
+          for i in info: print('資訊：',i)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(msg+'\n')
+          if fail:
+              for x in fail[:50]: print('::error::'+x)
+              sys.exit(1)
+          PY
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with: { path: ./_site }
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: { pages: write, id-token: write }
+    environment: { name: github-pages, url: '${{ steps.deployment.outputs.page_url }}' }
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

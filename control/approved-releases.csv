@@ -1,0 +1,2 @@
+tag,zip_name,zip_sha256,manifest_sha256,approvals_sha256,file_count,approved_by,approved_date,status
+v1.0.0,rel.zip,aede0c8a2d2de4cbb0c5f24c5862ebb721e74e8ab9a8e3d9832f61f3c6263dab,c40f8ecdc218221ea565a61c7d7dbba1be354053958c8d25c00a25702a9ff6bc,ed88f0cb97c9f304e94d5e5745e681714154f4113d89ddd33f5f259291e32975,2047,曾依絨/總務組長,2026-12-06,approved
